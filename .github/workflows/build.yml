@@ -1,0 +1,172 @@
+name: Build HongqiLINK IPA
+
+# 本仓库只存放构建流程，编译产物发布回源码仓库。
+# 私有仓库推送 v* tag 后会通过 repository_dispatch 触发本流程；也可手动指定 tag 编译。
+on:
+  repository_dispatch:
+    types: [build-release]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '私有仓库中要编译的 tag（例如 v0.0.0.64）'
+        required: true
+        default: 'v0.0.0.64'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - name: Resolve tag
+        id: meta
+        env:
+          EVENT_TAG: ${{ github.event.client_payload.tag }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          TAG="${EVENT_TAG:-$INPUT_TAG}"
+          case "$TAG" in v*) ;; *) TAG="v$TAG" ;; esac
+          test -n "$TAG" || { echo "missing tag" >&2; exit 1; }
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Building $TAG"
+
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ secrets.SOURCE_REPO }}
+          ref: ${{ steps.meta.outputs.tag }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          path: src
+          persist-credentials: false
+
+      - name: Frontend regression tests
+        working-directory: src
+        run: |
+          set -euo pipefail
+          for f in tests/*.cjs; do
+            echo "== $f"
+            node "$f"
+          done
+
+      - name: Select newest Xcode
+        run: |
+          set -euo pipefail
+          ls -d /Applications/Xcode*.app || true
+          XC="$(ls -d /Applications/Xcode_26*.app 2>/dev/null | head -n 1)"
+          if [ -z "$XC" ]; then XC="$(ls -d /Applications/Xcode*.app | tail -n 1)"; fi
+          echo "Using $XC"
+          sudo xcode-select -s "$XC/Contents/Developer"
+          xcodebuild -version
+
+      - name: Extract certs from upstream APK
+        working-directory: src
+        run: bash scripts/extract-from-apk.sh
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: src
+        run: xcodegen generate
+
+      - name: Build for simulator (compile check)
+        working-directory: src
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          xcodebuild -project HongqiLINK.xcodeproj -scheme HongqiLINK -configuration Debug \
+            -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath build/dd build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO 2>&1 | tee build/sim.log | tail -n 120
+
+      - name: Archive (unsigned)
+        working-directory: src
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          xcodebuild -project HongqiLINK.xcodeproj -scheme HongqiLINK -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' \
+            -archivePath build/HongqiLINK.xcarchive archive \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" 2>&1 | tee build/archive.log | tail -n 80
+
+      - name: Package unsigned IPA
+        working-directory: src
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          VERSION=$(sed -n 's/.*MARKETING_VERSION: "\(.*\)"/\1/p' project.yml | head -n1)
+          test -n "$VERSION"
+          if [ "$TAG" != "v$VERSION" ]; then
+            echo "tag $TAG does not match project.yml version v$VERSION" >&2
+            exit 1
+          fi
+          mkdir -p build/Payload
+          cp -R build/HongqiLINK.xcarchive/Products/Applications/HongqiLINK.app build/Payload/
+          (cd build && zip -qry "../HongqiLINK-${VERSION}-unsigned.ipa" Payload)
+          shasum -a 256 "HongqiLINK-${VERSION}-unsigned.ipa" > "HongqiLINK-${VERSION}-unsigned.ipa.sha256"
+          ls -la "HongqiLINK-${VERSION}-unsigned.ipa" "HongqiLINK-${VERSION}-unsigned.ipa.sha256"
+
+      - name: Verify IPA contents
+        working-directory: src
+        run: |
+          set -euo pipefail
+          unzip -l HongqiLINK-*-unsigned.ipa > ipa-list.txt
+          grep -E 'Payload/HongqiLINK.app/(Info.plist|web/index.html|web/app.js|web/ios-glass.css|certs/client.p12|certs/pinned_leaf.der)$' ipa-list.txt
+          if grep -E 'Payload/HongqiLINK.app/web/(h5\.glb|three\.min\.js|GLTFLoader\.js|car3d\.js|car360\.js|paint_mask\.png|car360/)' ipa-list.txt; then
+            echo "2.5D/3D resources should have been removed" >&2
+            exit 1
+          fi
+
+      - name: Build release notes from CHANGELOG
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          python3 - "$TAG" src/CHANGELOG.md > release_notes.md <<'PY'
+          import re, sys
+          tag, path = sys.argv[1], sys.argv[2]
+          ver = tag.lstrip('vV')
+          lines = open(path, encoding='utf-8').read().splitlines()
+          out, grab = [], False
+          for line in lines:
+              m = re.match(r'^##\s+\[?v?([0-9][^\s\]]*)', line)
+              if m:
+                  if grab:
+                      break
+                  if m.group(1).strip() == ver:
+                      grab = True
+                  continue
+              if grab:
+                  out.append(line)
+          body = '\n'.join(out).strip()
+          print('## 更新日志\n')
+          if body:
+              print(body)
+          else:
+              print(f'- 版本 {ver} 构建发布（未在 CHANGELOG.md 中找到对应小节）')
+          PY
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          TARGET_REPO: ${{ secrets.SOURCE_REPO }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          IPA="src/HongqiLINK-${VERSION}-unsigned.ipa"
+          SHA="src/HongqiLINK-${VERSION}-unsigned.ipa.sha256"
+          test -f "$IPA"
+          test -f "$SHA"
+          if gh release view "$TAG" --repo "$TARGET_REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" --repo "$TARGET_REPO" --clobber "$IPA" "$SHA"
+            gh release edit "$TAG" --repo "$TARGET_REPO" --title "红旗LINK $VERSION" --notes-file release_notes.md
+          else
+            gh release create "$TAG" --repo "$TARGET_REPO" --title "红旗LINK $VERSION" \
+              --notes-file release_notes.md "$IPA" "$SHA"
+          fi
+          echo "Published release $TAG"
