@@ -186,7 +186,17 @@ jobs:
           BUILD=$(sed -n 's/.*CURRENT_PROJECT_VERSION: "\(.*\)"/\1/p' src/project.yml | head -n1)
           export VERSION TAG BUILD
           python3 - <<'PY'
-          import json, os, datetime
+          import json, os, datetime, re
+          notes = []
+          try:
+              for line in open('release_notes.md', encoding='utf-8'):
+                  t = line.strip()
+                  if t.startswith('- '):
+                      t = re.sub(r'^-\s*', '', t).replace('**', '').strip()
+                      if t:
+                          notes.append(t)
+          except Exception:
+              notes = []
           p = 'meta/versions.json'
           try:
               with open(p, encoding='utf-8') as f:
@@ -201,6 +211,7 @@ jobs:
               'tag': os.environ['TAG'],
               'build': int(os.environ.get('BUILD') or 0),
               'updatedAt': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+              'notes': notes,
               'versions': versions,
           }
           with open(p, 'w', encoding='utf-8') as f:
